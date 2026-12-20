@@ -16,7 +16,6 @@ Sharon Li
 [![arXiv: 2605.30834](https://img.shields.io/badge/arXiv-2605.30834-b31b1b)](https://arxiv.org/abs/2605.30834)
 
 
-**Rollouts → Detector training → Seen and unseen evaluation**
 
 </div>
 
