@@ -1,0 +1,21 @@
+policy: pi0
+window: 8
+history: 16
+hidden_dim: 256
+epochs: 300
+batch_size: 64
+learning_rate: 0.0005
+optimizer: AdamW
+l2: 0.1
+weight_decay: 0.01
+inter_margin: 1.0
+intra_margin: 0.5
+intra_weight: 0.005
+warmup_epochs: 0
+alphas: [0.15, 0.20, 0.25]
+grid:
+  policy:
+    window: [1, 4, 5, 8, 16]
+    inter_margin: [0.1, 0.2, 0.3, 0.5, 1.0]
+    intra_margin: [0.1, 0.2, 0.3, 0.5, 1.0]
+    intra_weight: [0.001, 0.005, 0.01, 0.1, 1.0]

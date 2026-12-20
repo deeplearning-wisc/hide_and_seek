@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hide-and-seek-vla"
+version = "0.1.0"
+description = "Trajectory-level failure monitoring for OpenVLA and pi0 on LIBERO-10"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.2", "numpy>=1.26", "PyYAML>=6", "scikit-learn>=1.4"]
+
+[project.scripts]
+hns = "hns.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hns*"]

@@ -1,0 +1,29 @@
+policy: openvla
+window: 4
+history: 16
+hidden_dim: 256
+epochs: 300
+batch_size: 64
+learning_rate: 0.0005
+optimizer: AdamW
+l2: 0.1
+weight_decay: 0.01
+inter_margin: 1.0
+intra_margin: 0.2
+intra_weight: 0.1
+warmup_epochs: 50
+alphas: [0.15, 0.20, 0.25]
+grid:
+  shared:
+    optimizer: [Adam, AdamW, SGD]
+    learning_rate: [0.01, 0.005, 0.001, 0.0005, 0.0001]
+    l2: [1.0, 0.1, 0.01, 0.001, 0.0001]
+    epochs: [100, 300, 500, 1000]
+    warmup_epochs: [0, 50, 100, 150]
+    hidden_dim: [128, 256, 512]
+    history: [1, 4, 8, 16, all]
+  policy:
+    window: [1, 4, 5, 8, 16]
+    inter_margin: [0.1, 0.2, 0.3, 0.5, 1.0]
+    intra_margin: [0.1, 0.2, 0.3, 0.5, 1.0]
+    intra_weight: [0.001, 0.005, 0.01, 0.1, 1.0]
