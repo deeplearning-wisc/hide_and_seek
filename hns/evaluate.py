@@ -28,21 +28,13 @@ def prediction_band(success_scores, alpha):
     return center + width * scale
 
 
-def metrics(scores, success, band, lengths=None, protocol="episode"):
-    if protocol not in {"episode", "historical"}:
-        raise ValueError("Unknown evaluation protocol")
-    lengths = np.full(len(scores), scores.shape[1]) if lengths is None else np.asarray(lengths)
-    if lengths.shape != (len(scores),) or np.any(lengths < 1) or np.any(lengths > scores.shape[1]):
-        raise ValueError("Invalid episode lengths")
+def metrics(scores, success, band):
     success = np.asarray(success, dtype=bool)
     failure = ~success
     crossings = scores >= band
-    if protocol == "episode":
-        crossings &= np.arange(scores.shape[1])[None] < lengths[:, None]
-    else:
-        lengths = np.full(len(scores), scores.shape[1])
     detected = crossings.any(1)
-    time = np.where(detected, crossings.argmax(1), lengths) / lengths
+    horizon = scores.shape[1]
+    time = np.where(detected, crossings.argmax(1), horizon) / horizon
     tpr = float(detected[failure].mean()) if failure.any() else None
     tnr = float((~detected[success]).mean()) if success.any() else None
     both = tpr is not None and tnr is not None
@@ -55,7 +47,7 @@ def metrics(scores, success, band, lengths=None, protocol="episode"):
             "TPR": tpr, "TNR": tnr}
 
 
-def score_group(scores, success, calibration_scores, calibration_success, alphas, rng, protocol):
+def score_group(scores, success, calibration_scores, calibration_success, alphas, rng):
     horizon = max(map(len, scores + calibration_scores))
     calibration = pad_scores(calibration_scores, horizon)[np.asarray(calibration_success, dtype=bool)]
     rng.shuffle(calibration)
@@ -63,7 +55,7 @@ def score_group(scores, success, calibration_scores, calibration_success, alphas
     by_alpha, bands = [], {}
     for alpha in alphas:
         band = prediction_band(calibration, alpha)
-        by_alpha.append({"alpha": alpha, **metrics(test, success, band, [len(s) for s in scores], protocol)})
+        by_alpha.append({"alpha": alpha, **metrics(test, success, band)})
         bands[str(alpha)] = band.tolist()
     means = {key: float(np.mean([r[key] for r in by_alpha])) if by_alpha[0][key] is not None else None
              for key in ["bACC", "wACC", "wACC_reverse", "TWA"]}
@@ -72,17 +64,17 @@ def score_group(scores, success, calibration_scores, calibration_success, alphas
             "ROC_AUC": auc, "mean": means, "by_alpha": by_alpha, "bands": bands}
 
 
-def score_splits(scores, success, alphas, rng, protocol="episode"):
+def score_splits(scores, success, alphas, rng):
     results = {}
     for name, calibration_name in [("unseen", "seen"), ("seen", "calibration")]:
         result = score_group(scores[name], success[name], scores[calibration_name],
-                             success[calibration_name], alphas, rng, protocol)
+                             success[calibration_name], alphas, rng)
         results[name] = {"calibration_split": calibration_name, **result}
     bacc = [results[name]["mean"]["bACC"] for name in ["seen", "unseen"]]
     return {"splits": results, "mean_bacc": float(np.mean(bacc)) if all(v is not None for v in bacc) else None}
 
 
-def evaluate(data, checkpoint, output, device="cpu", protocol="episode"):
+def evaluate(data, checkpoint, output, device="cpu"):
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if saved.get("version") != 2:
         raise ValueError("Expected a version-2 detector checkpoint")
@@ -96,9 +88,9 @@ def evaluate(data, checkpoint, output, device="cpu", protocol="episode"):
     scores = {name: predict(model, group, device, cfg["batch_size"]) for name, group in episodes.items()}
     success = {name: [s for _, s in group] for name, group in episodes.items()}
     report = {"policy": cfg["policy"], "seed": manifest["seed"],
-              "alphas": cfg["alphas"], "protocol": protocol,
+              "alphas": cfg["alphas"],
               **score_splits(scores, success, cfg["alphas"],
-                             restore_rng(saved["calibration_rng_state"]), protocol)}
+                             restore_rng(saved["calibration_rng_state"]))}
     write_json(output, report)
     for name, result in report["splits"].items():
         print(name, result["mean"])
