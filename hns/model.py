@@ -2,6 +2,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .data import collate
+
 
 class Detector(nn.Module):
     def __init__(self, input_dim, hidden_dim=256, history=16):
@@ -18,13 +20,14 @@ class Detector(nn.Module):
             return self.fc(states).sigmoid().squeeze(-1)
         batch, steps, dim = x.shape
         padded = F.pad(x, (0, 0, self.history, 0))
-        windows = padded.unfold(1, self.history, 1)[:, :steps].permute(0, 1, 3, 2)
+        windows = torch.stack([padded[:, t:t + self.history] for t in range(steps)], dim=1)
         states, _ = self.lstm(windows.reshape(batch * steps, self.history, dim))
-        return self.fc(states[:, -1]).sigmoid().reshape(batch, steps)
+        return self.fc(states[:, -1].reshape(batch, steps, -1)).sigmoid().squeeze(-1)
 
 
 def losses(scores, mask, success, inter_margin=1.0, intra_margin=0.2):
-    peaks = scores.masked_fill(~mask, -torch.inf).amax(1)
+    peaks = torch.stack([values[valid][torch.topk(values[valid], k=1).indices].mean()
+                         for values, valid in zip(scores, mask)])
     zero = scores.sum() * 0
     inter = zero
     if success.any() and (~success).any():
@@ -40,6 +43,8 @@ def losses(scores, mask, success, inter_margin=1.0, intra_margin=0.2):
 
 
 @torch.inference_mode()
-def predict(model, episodes, device):
+def predict(model, episodes, device, batch_size=64):
     model.eval()
-    return [model(x.to(device)[None])[0].cpu().numpy() for x, _ in episodes]
+    x, _, _ = collate(episodes, "cpu")
+    scores = torch.cat([model(batch.to(device)).cpu() for batch in x.split(batch_size)])
+    return [row[:len(features)].numpy() for row, (features, _) in zip(scores, episodes)]

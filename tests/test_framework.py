@@ -14,7 +14,7 @@ from hns.data import aggregate, make_splits, read_index, validate_splits, write_
 from hns.evaluate import evaluate, metrics, prediction_band
 from hns.model import Detector, losses
 from hns.rollout import commands, convert
-from hns.train import SHARED_PARAMETERS, candidates, fit, train
+from hns.train import read_config, train, validate_config
 
 
 torch.set_num_threads(1)
@@ -30,6 +30,32 @@ class MethodTests(unittest.TestCase):
         (inter + intra).backward()
         self.assertTrue(torch.isfinite(scores.grad).all())
         self.assertTrue((scores.grad[:, -1] == 0).all())
+
+    def test_topk_tie_gradient_selects_one_peak(self):
+        scores = torch.full((2, 4), .5, requires_grad=True)
+        mask = torch.ones_like(scores, dtype=torch.bool)
+        inter, _ = losses(scores, mask, torch.tensor([False, True]))
+        inter.backward()
+        self.assertEqual((scores.grad[0] != 0).sum().item(), 1)
+        self.assertEqual((scores.grad[1] != 0).sum().item(), 1)
+
+    def test_padding_cannot_trigger_episode_alarm(self):
+        scores = np.array([[.1, .8, .8, .8], [.1, .1, .1, .1]])
+        band = np.array([.5, .5, .05, .05])
+        corrected = metrics(scores, [0, 1], band, lengths=[2, 2])
+        old = metrics(scores, [0, 1], band, lengths=[2, 2], protocol="historical")
+        self.assertEqual(corrected["TNR"], 1.)
+        self.assertEqual(old["TNR"], 0.)
+        self.assertEqual(corrected["TWA"], .75)
+        self.assertEqual(old["TWA"], .375)
+
+    def test_historical_class_weights_are_explicit(self):
+        scores = np.array([[.1], [.1], [.8], [.8]])
+        for protocol in ["episode", "historical"]:
+            result = metrics(scores, [1, 1, 1, 0], [.5], protocol=protocol)
+            self.assertEqual(result["wACC"], .75)
+            self.assertAlmostEqual(result["wACC_reverse"], 11 / 12)
+            self.assertEqual(result["accuracy"], .75)
 
     def test_causal_history(self):
         model = Detector(4, 8, 3).eval()
@@ -74,20 +100,12 @@ class MethodTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prediction_band(scores[:3], .2)
 
-    def test_grid_and_backend_contract(self):
+    def test_config_and_backend_contract(self):
         for policy in ["openvla", "pi0"]:
-            cfg = yaml.safe_load((Path(__file__).parents[1] / "configs" / f"{policy}.yaml").read_text())
-            self.assertEqual(len(candidates(cfg, True)), 625)
-            self.assertEqual(len(candidates(cfg, False)), 1)
-            if policy == "openvla":
-                shared = candidates(cfg, True, "shared")
-                self.assertEqual(len(shared), 18000)
-                self.assertEqual(set(cfg["grid"]["shared"]), set(SHARED_PARAMETERS))
-                self.assertEqual({c["history"] for c in shared}, {1, 4, 8, 16, "all"})
-            invalid = copy.deepcopy(cfg)
-            invalid["grid"]["policy"]["window"] = [0]
+            cfg = read_config(Path(__file__).parents[1] / "configs" / f"{policy}.yaml")
+            invalid = dict(cfg, window=0)
             with self.assertRaises(ValueError):
-                candidates(invalid, True)
+                validate_config(invalid)
         planned = commands("pi0", "/backend", "/raw", "/server/python", "/env/python")
         self.assertEqual(planned[0][planned[0].index("--policy.config") + 1], "pi0_libero")
         self.assertEqual(planned[1][planned[1].index("--args.replan_steps") + 1], "8")
@@ -108,6 +126,31 @@ class MethodTests(unittest.TestCase):
 
 
 class DataTests(unittest.TestCase):
+    def test_openvla_layer_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "raw"
+            source.mkdir()
+            hidden = torch.tensor([0., 2., 10.])[None, :, None, None].expand(2, 3, 2, 4).clone()
+            hidden[:, :, 1] += 2
+            hidden[1] += 100
+            record = dict(hidden_states=hidden, task_id=0, episode_idx=0, episode_success=True)
+            path = source / "task0--ep0--succ1.pkl"
+            with path.open("wb") as stream:
+                pickle.dump(record, stream)
+            for layer, expected in [("final", [11., 111.]), ("mean", [5., 105.])]:
+                convert("openvla", source, root / layer, feature_layer=layer)
+                with np.load(root / layer / "task0--ep0.npz") as saved:
+                    np.testing.assert_allclose(saved["features"], np.repeat(np.array(expected)[:, None], 4, axis=1))
+                self.assertEqual(read_index(root / layer)["episodes"][0]["feature_layer"], layer)
+            record["hidden_states"] = hidden[:, -1]
+            with path.open("wb") as stream:
+                pickle.dump(record, stream)
+            with self.assertRaisesRegex(ValueError, "Layer averaging requires"):
+                convert("openvla", source, root / "invalid", feature_layer="mean")
+            with self.assertRaises(ValueError):
+                convert("pi0", source, root / "invalid-pi0", feature_layer="mean")
+
     def test_import_both_policies(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -151,6 +194,9 @@ class DataTests(unittest.TestCase):
                    for task in range(10) for episode in range(50)]
         index = {"version": 1, "policy": "openvla", "episodes": records}
         manifest = make_splits(index)
+        self.assertEqual(manifest, make_splits(index, seed=0))
+        self.assertNotEqual(manifest["splits"], make_splits(index, seed=1)["splits"])
+        self.assertEqual(manifest["splits"]["train"][:3], ["task2--ep44", "task2--ep39", "task2--ep7"])
         self.assertEqual({k: len(v) for k, v in manifest["splits"].items()},
                          {"train": 210, "calibration": 35, "seen": 105, "unseen": 150})
         bad = copy.deepcopy(manifest)
@@ -160,10 +206,10 @@ class DataTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
-    def test_training_selection_checkpoint_and_evaluation(self):
+    def test_training_uses_only_train_and_evaluation_repeats(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            records, split = [], {k: [] for k in ["train", "calibration", "seen", "unseen"]}
+            records = []
             for task in range(10):
                 for episode in range(50):
                     key = f"task{task}--ep{episode}"
@@ -171,97 +217,55 @@ class PipelineTests(unittest.TestCase):
                     feature = np.ones((12 + episode % 3, 4), dtype=np.float32) * (1 - success)
                     feature[:, 1] = np.arange(len(feature)) / 20
                     np.savez_compressed(root / f"{key}.npz", features=feature)
-                    records.append({"id": key, "task": task, "episode": episode, "success": success,
-                                    "length": len(feature), "dim": 4})
-                    group = "unseen" if task >= 7 else "train" if episode < 30 else "calibration" if episode < 35 else "seen"
-                    split[group].append(key)
-            index = {"version": 1, "policy": "openvla", "episodes": records}
-            manifest = {**index, "splits": split}
+                    records.append(dict(id=key, task=task, episode=episode, success=success,
+                                        length=len(feature), dim=4))
+            index = dict(version=1, policy="pi0", episodes=records)
+            manifest = make_splits(index, seed=2)
             write_json(root / "index.json", index)
             write_json(root / "splits.json", manifest)
-            cfg = yaml.safe_load((Path(__file__).parents[1] / "configs/openvla.yaml").read_text())
-            cfg.update(epochs=1, batch_size=16, hidden_dim=8, history=3, warmup_epochs=0,
-                       grid={"shared": {"optimizer": ["Adam", "AdamW", "SGD"], "history": [3, "all"]},
-                             "policy": {"window": [1, 4], "intra_margin": [.2, .5]}})
+            cfg = yaml.safe_load((Path(__file__).parents[1] / "configs/pi0.yaml").read_text())
+            cfg.update(epochs=1, batch_size=16, hidden_dim=8, history=3, window=4, warmup_epochs=50)
             (root / "config.yaml").write_text(yaml.safe_dump(cfg))
             from hns.data import load_episodes
-            reads, training_lengths = [], []
+            reads = []
             def observed_load(data, meta, ids, window):
                 reads.extend(ids)
                 return load_episodes(data, meta, ids, window)
-            def observed_fit(episodes, params, device):
-                self.assertEqual(len(episodes), len(split["train"]))
-                training_lengths.append((params["window"], len(episodes[0][0])))
-                return fit(episodes, params, device)
-            with patch("hns.train.load_episodes", side_effect=observed_load), patch("hns.train.fit", side_effect=observed_fit):
-                bacc = train(root, root / "splits.json", root / "config.yaml", root / "run", search=True)
-            self.assertEqual(set(reads), {r["id"] for r in records})
-            self.assertEqual(set(training_lengths), {(1, 12), (4, 3)})
-            selection = json.loads((root / "run/search.json").read_text())
-            self.assertEqual(selection["selection"], "mean_bacc")
-            self.assertEqual(len(selection["trials"]), 10)
-            self.assertEqual(bacc, max(t["mean_bacc"] for t in selection["trials"] if t["stage"] == "policy"))
-            shared = yaml.safe_load((root / "run/shared.yaml").read_text())
-            for trial in selection["trials"]:
-                self.assertEqual(trial["mean_bacc"], (trial["seen_bacc"] + trial["unseen_bacc"]) / 2)
-                if trial["stage"] == "policy":
-                    self.assertEqual({key: trial["config"][key] for key in SHARED_PARAMETERS}, shared)
-            report = evaluate(root, root / "run/detector.pt", root / "evaluation.json")
-            self.assertEqual(report["mean_bacc"], bacc)
-            for name in ["seen", "unseen"]:
-                self.assertEqual(report["splits"][name]["mean"]["bACC"], selection[f"{name}_bacc"])
-            self.assertEqual(report["splits"]["seen"]["count"], 105)
-            self.assertEqual(report["splits"]["unseen"]["count"], 150)
-            repeated = evaluate(root, root / "run/detector.pt", root / "repeated.json")
-            self.assertEqual(report, repeated)
-            for result in report["splits"].values():
-                self.assertEqual(len(result["by_alpha"]), 3)
-                self.assertTrue(all(0 <= value <= 1 for value in result["mean"].values()))
-            with self.assertRaises(FileExistsError):
-                evaluate(root, root / "run/detector.pt", root / "evaluation.json")
-            with self.assertRaises(FileExistsError):
-                train(root, root / "splits.json", root / "config.yaml", root / "run", search=True)
+            with patch("hns.train.load_episodes", side_effect=observed_load):
+                train(root, root / "splits.json", root / "config.yaml", root / "run", warmup_epochs=0)
+            self.assertEqual(reads, manifest["splits"]["train"])
+            reports = {}
+            for protocol in ["episode", "historical"]:
+                first = evaluate(root, root / "run/detector.pt", root / f"{protocol}.json", protocol=protocol)
+                reports[protocol] = first
+                np.random.seed(19)
+                np.random.rand(100)
+                second = evaluate(root, root / "run/detector.pt", root / f"{protocol}-repeat.json", protocol=protocol)
+                self.assertEqual(first, second)
+                self.assertEqual(first["splits"]["seen"]["count"], 105)
+                self.assertEqual(first["splits"]["unseen"]["count"], 150)
+                for group in first["splits"].values():
+                    for metric in ["wACC", "wACC_reverse"]:
+                        self.assertAlmostEqual(group["mean"][metric],
+                                               np.mean([row[metric] for row in group["by_alpha"]]))
+            for split in ["seen", "unseen"]:
+                self.assertEqual(reports["episode"]["splits"][split]["bands"],
+                                 reports["historical"]["splits"][split]["bands"])
+            train(root, root / "splits.json", root / "config.yaml", root / "repeat", warmup_epochs=0)
+            first = torch.load(root / "run/detector.pt", weights_only=True)
+            second = torch.load(root / "repeat/detector.pt", weights_only=True)
+            self.assertEqual(first["config"]["warmup_epochs"], 0)
+            self.assertEqual(yaml.safe_load((root / "config.yaml").read_text())["warmup_epochs"], 50)
+            self.assertEqual(first["calibration_rng_state"], second["calibration_rng_state"])
+            for key in first["state_dict"]:
+                self.assertTrue(torch.equal(first["state_dict"][key], second["state_dict"][key]))
 
-            def controlled_fit(episodes, params, device):
-                model = Detector(4, params["hidden_dim"], params["history"])
-                model.candidate = params["intra_margin"]
-                return model
-            def controlled_predict(model, episodes, device):
-                if len(episodes) == 35:
-                    return [np.array([.5]) for _ in episodes]
-                if len(episodes) == 105:
-                    values = [.1 if success else .8 for _, success in episodes]
-                    if model.candidate == .5:
-                        success_ids = [i for i, (_, success) in enumerate(episodes) if success]
-                        for i in success_ids[len(success_ids) // 2:]:
-                            values[i] = .9
-                else:
-                    values = [.2 if success else .95 for _, success in episodes]
-                return [np.array([value]) for value in values]
-            cfg["grid"]["policy"] = {"intra_margin": [.2, .5]}
-            (root / "rank-config.yaml").write_text(yaml.safe_dump(cfg))
-            with patch("hns.train.fit", side_effect=controlled_fit), patch("hns.train.predict", side_effect=controlled_predict):
-                selected = train(root, root / "splits.json", root / "rank-config.yaml", root / "rank-run",
-                                 search=True, shared_config=root / "run/shared.yaml")
-            ranking = json.loads((root / "rank-run/search.json").read_text())
-            self.assertEqual([t["seen_bacc"] for t in ranking["trials"]], [1., .75])
-            self.assertEqual([t["unseen_bacc"] for t in ranking["trials"]], [.5, 1.])
-            self.assertEqual(selected, .875)
-            self.assertEqual(ranking["selected_config"]["intra_margin"], .5)
+    def test_search_rejected_before_reading_any_data(self):
+        with patch("hns.train.load_episodes") as load:
+            with self.assertRaisesRegex(ValueError, "fixed configuration"):
+                train("missing", "missing", "missing", "missing", search=True)
+            load.assert_not_called()
 
-            index["policy"] = manifest["policy"] = cfg["policy"] = "pi0"
-            (root / "index.json").write_text(json.dumps(index))
-            (root / "pi0-splits.json").write_text(json.dumps(manifest))
-            cfg["grid"] = {"policy": {"intra_weight": [.005, .1]}}
-            (root / "pi0-config.yaml").write_text(yaml.safe_dump(cfg))
-            with self.assertRaisesRegex(ValueError, "shared-config"):
-                train(root, root / "pi0-splits.json", root / "pi0-config.yaml", root / "pi0-missing", search=True)
-            pi0_bacc = train(root, root / "pi0-splits.json", root / "pi0-config.yaml", root / "pi0-run",
-                             search=True, shared_config=root / "run/shared.yaml")
-            pi0_cfg = yaml.safe_load((root / "pi0-run/config.yaml").read_text())
-            self.assertEqual({key: pi0_cfg[key] for key in SHARED_PARAMETERS}, shared)
-            pi0_report = evaluate(root, root / "pi0-run/detector.pt", root / "pi0-evaluation.json")
-            self.assertEqual(pi0_report["mean_bacc"], pi0_bacc)
 
 if __name__ == "__main__":
     unittest.main()

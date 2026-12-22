@@ -35,7 +35,9 @@ def array(value):
     return np.asarray(value, dtype=np.float32)
 
 
-def openvla_episodes(source):
+def openvla_episodes(source, feature_layer="final"):
+    if feature_layer not in {"final", "mean"}:
+        raise ValueError("Feature layer must be final or mean")
     for path in sorted(Path(source).glob("task*--ep*.pkl")):
         if path.name.endswith(".embeddings.pkl"):
             continue
@@ -43,8 +45,12 @@ def openvla_episodes(source):
         if raw.get("task_suite_name", "libero_10") != "libero_10":
             raise ValueError("Only LIBERO-10 rollouts are supported")
         features = array(raw["hidden_states"])
+        if features.ndim == 4:
+            features = features[:, -1] if feature_layer == "final" else features.mean(1)
+        elif feature_layer == "mean":
+            raise ValueError("Layer averaging requires hidden states shaped [time, layer, token, dimension]")
         if features.ndim != 3:
-            raise ValueError("OpenVLA hidden states must have shape [time, feature axis, dimension]")
+            raise ValueError("OpenVLA hidden states must have shape [time, token, dimension] or [time, layer, token, dimension]")
         episode = raw.get("episode_idx", raw.get("eposide_idx"))
         yield int(raw["task_id"]), int(episode), bool(raw["episode_success"]), features.mean(1)
 
@@ -89,11 +95,13 @@ def pi0_episodes(source):
         yield task, episode, bool(raw["episode_success"]), features
 
 
-def convert(policy, source, output):
+def convert(policy, source, output, feature_layer="final"):
+    if feature_layer not in {"final", "mean"} or (policy != "openvla" and feature_layer != "final"):
+        raise ValueError("Feature-layer selection is supported for OpenVLA only")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     records = []
-    iterator = openvla_episodes(source) if policy == "openvla" else pi0_episodes(source)
+    iterator = openvla_episodes(source, feature_layer) if policy == "openvla" else pi0_episodes(source)
     for task, episode, success, features in iterator:
         features = np.asarray(features, dtype=np.float32)
         if features.ndim != 2 or min(features.shape) == 0 or not np.isfinite(features).all():
@@ -103,6 +111,8 @@ def convert(policy, source, output):
             np.savez_compressed(stream, features=features)
         records.append({"id": key, "task": task, "episode": episode, "success": int(success),
                         "length": len(features), "dim": features.shape[1]})
+        if policy == "openvla":
+            records[-1]["feature_layer"] = feature_layer
     if not records:
         raise ValueError("No rollout records found")
     if len({r["dim"] for r in records}) != 1:

@@ -32,30 +32,43 @@ def read_index(root):
     return index
 
 
-def make_splits(index, seen_tasks=None):
-    records = index["episodes"]
-    rng = np.random.default_rng()
+def rng_state(rng):
+    kind, keys, position, gaussian, cached = rng.get_state()
+    return [kind, keys.tolist(), position, gaussian, cached]
+
+
+def restore_rng(state):
+    rng = np.random.RandomState()
+    kind, keys, position, gaussian, cached = state
+    rng.set_state((kind, np.asarray(keys, dtype=np.uint32), position, gaussian, cached))
+    return rng
+
+
+def make_splits(index, seen_tasks=None, seed=0):
+    records = sorted(index["episodes"], key=lambda r: (r["task"], r["episode"]))
+    rng = np.random.RandomState(seed)
+    generator = torch.Generator().manual_seed(seed)
     tasks = sorted({r["task"] for r in records})
     if len(tasks) != 10:
         raise ValueError("LIBERO-10 requires all 10 tasks")
-    seen_tasks = list(rng.permutation(tasks)[:7]) if seen_tasks is None else seen_tasks
+    rng.shuffle(tasks)
+    seen_tasks = tasks[:7] if seen_tasks is None else seen_tasks
     if len(set(seen_tasks)) != 7 or not set(seen_tasks) <= set(tasks):
         raise ValueError("Provide exactly seven distinct seen task IDs")
     splits = {k: [] for k in ["train", "calibration", "seen", "unseen"]}
-    for task in tasks:
+    for task in seen_tasks:
         ids = [r["id"] for r in records if r["task"] == task]
-        ids = rng.permutation(ids).tolist()
-        if task not in seen_tasks:
-            splits["unseen"].extend(ids)
-            continue
+        ids = [ids[i] for i in torch.randperm(len(ids), generator=generator).tolist()]
         n_train, n_cal = int(0.6 * len(ids)), int(0.1 * len(ids))
         if min(n_train, n_cal, len(ids) - n_train - n_cal) < 1:
             raise ValueError("Each seen task needs at least ten rollouts")
         splits["train"].extend(ids[:n_train])
         splits["calibration"].extend(ids[n_train:n_train + n_cal])
         splits["seen"].extend(ids[n_train + n_cal:])
-    splits = {k: rng.permutation(v).tolist() for k, v in splits.items()}
-    manifest = {"version": 1, "policy": index["policy"], "episodes": records, "splits": splits}
+    splits["unseen"] = [r["id"] for r in records if r["task"] not in seen_tasks]
+    manifest = {"version": 2, "policy": index["policy"], "episodes": index["episodes"],
+                "seed": seed, "seen_tasks": seen_tasks, "splits": splits,
+                "numpy_state": rng_state(rng), "torch_state": generator.get_state().tolist()}
     validate_splits(index, manifest)
     return manifest
 

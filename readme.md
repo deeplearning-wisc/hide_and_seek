@@ -67,45 +67,28 @@ hns prepare --policy pi0 --source PI0_RECORDS --output data/pi0
 
 ## 2. Train the detector
 
-Create the split once, then reuse it for training and evaluation.
+Create a seeded split once, then train with the supplied fixed parameters.
 
 ```bash
-hns split --data data/openvla --output runs/openvla-splits.json
-hns train --data data/openvla --splits runs/openvla-splits.json \
-  --config configs/openvla.yaml --output runs/openvla --device cuda --search
+hns split --data data/pi0 --seed 0 --output runs/pi0-seed0-splits.json
+hns train --data data/pi0 --splits runs/pi0-seed0-splits.json \
+  --config configs/pi0.yaml --output runs/pi0-seed0 --device cuda
 ```
 
-For π₀, reuse the shared parameters selected on OpenVLA:
+For OpenVLA, substitute `data/openvla` and `configs/openvla.yaml`. Use `--device cpu` for CPU execution. `--seen-tasks` accepts seven task IDs in the desired order; overriding them changes the historical split.
 
-```bash
-hns split --data data/pi0 --output runs/pi0-splits.json
-hns train --data data/pi0 --splits runs/pi0-splits.json \
-  --config configs/pi0.yaml --shared-config runs/openvla/shared.yaml \
-  --output runs/pi0 --device cuda --search
-```
-
-Use `--device cpu` for CPU execution. To choose the seven seen tasks explicitly, pass `--seen-tasks` followed by their IDs to `hns split`.
-
-`--search` automatically selects the detector through hyperparameter search.
-
-Each run saves:
-
-- `detector.pt`: selected model weights, configuration and split manifest.
-- `config.yaml`: selected training parameters.
-- `search.json`: every candidate's seen bACC, unseen bACC, their mean and the selection.
-- `trials.jsonl`: candidate results appended as training progresses.
-- `splits.json`: task and episode assignments.
-
-Search runs also save `shared.yaml` for reuse across policies. OpenVLA saves the first stage's selected checkpoint as `shared-detector.pt`; `detector.pt` contains the final policy-specific selection.
+Each run saves `detector.pt`, `config.yaml`, `splits.json`, and `training.json`. Checkpoints include the configuration, split manifest and calibration RNG state. Training uses fixed parameters; `--search` is unavailable.
 
 ## 3. Evaluate
 
 ```bash
-hns evaluate --data data/openvla --checkpoint runs/openvla/detector.pt \
-  --output runs/openvla/evaluation.json --device cuda
+hns evaluate --data data/pi0 --checkpoint runs/pi0-seed0/detector.pt \
+  --protocol episode --output runs/pi0-seed0/evaluation.json --device cuda
 ```
 
-Evaluation reports **bACC, wACC, TWA and ROC-AUC** for seen and unseen tasks. Functional conformal bands are calibrated on successful rollouts: the calibration split for seen evaluation, and the seen split for unseen evaluation. Results include each significance level, the mean across `0.15, 0.20, 0.25`, and the fitted bands.
+Evaluation reports bACC, wACC, wACC_reverse, TWA and ROC-AUC across α = 0.15, 0.20, 0.25. With β the success fraction, `wACC` = β·TNR + (1−β)·TPR and `wACC_reverse` = β·TPR + (1−β)·TNR. Both weights are reported for each α and their means. Successful rollouts calibrate the bands: the calibration split for seen evaluation, and the seen split for unseen evaluation.
+
+`--protocol episode` counts alarms within each trajectory and normalizes detection time by its length. `--protocol historical` uses edge-padded trajectories and the common horizon. The archived runs correspond to `historical` with `wACC_reverse`. Both protocols use the same fitted bands and report both weightings.
 
 ## Acknowledgements
 
